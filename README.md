@@ -111,6 +111,14 @@ Use a Python environment containing the V-MoE dependencies in the table above. S
 
 Use a separate PyTorch environment for plaintext evaluation. [`plaintext/requirements.txt`](plaintext/requirements.txt) records the original environment, including `transformers==4.49.0` and a pinned lm-evaluation-harness revision. It also mixes `torch==2.10.0+cu128` with CUDA 12.1 component pins and `triton==2.1.0`; it is not a validated fresh-install recipe. Select mutually compatible PyTorch/CUDA packages for your machine before running these evaluations.
 
+Run the CPU regression tests from the repository root with PyTorch, NumPy and
+Pillow installed. They use small synthetic inputs and require no checkpoints
+or Bazel build.
+
+```bash
+PYTHONPATH=plaintext:python python3 -m unittest discover -s tests -v
+```
+
 ### 3. Prepare Runtime Resources
 
 Select a writable persistent COT cache with `COT_DATA_DIR`; the default is `capricorn/internal/cot_data` under the repository. Use distinct result directories for distinct experiment configurations. Model weights and evaluation datasets are prepared separately in the examples below.
@@ -240,9 +248,22 @@ Batch preparation expects the two real-checkpoint `research` base artifacts expo
 
 `--network` accepts `native`, `lan`, or `wan`; `--routing` accepts `token_choice`, `expert_choice`, or `both`. An existing single artifact represents one routing mode. Batch artifacts are read from `ARTIFACT_ROOT/ROUTING/SAMPLE_ID`. Repeating a batch invocation with the same configuration and `--run-dir` resumes validated completed samples. `--timeout` controls the time limit per two-party run; `--skip-build` reuses the runner. Single runs write per-routing outputs and `verification.json`; batch runs write per-sample summaries and `progress.json`.
 
+Keep the per-sample logs, run status, reference logits and both party outputs
+with the original artifacts. Resume and aggregation validate these files
+against each summary. If a sample has changed, rerun the same batch command
+to recompute just the affected jobs before aggregating. A matching legacy
+summary is upgraded on resume without repeating inference.
+
 ### Plaintext Evaluation
 
 Prepare the model checkpoints, tokenizer files, and evaluation datasets separately. Keep the repository's customized `config.json`, configuration, and modeling files when adding checkpoint/tokenizer assets to each model directory; replacing them with upstream source files changes the evaluation behavior. Model loading uses local files. The supported models are `deepseek-moe-16b-base`, `Qwen1.5-MoE-A2.7B`, and `OLMoE-1B-7B-0125-Instruct`.
+
+For DeepSeek, keep `deepseek_routing.py` beside `modeling_deepseek_original.py`
+in the checkpoint directory. Native inference and routing fidelity group
+candidates by integer expert ID and break equal-weight capacity ties in token
+order. Fixed-point RMSNorm keeps the mean square, epsilon addition and
+reciprocal square root in FP32, then quantizes the inverse RMS back to Q18.
+This preserves small values such as the DeepSeek and Qwen epsilon of 1e-6.
 
 ```bash
 MODEL=OLMoE-1B-7B-0125-Instruct MODEL_PATH=/path/to/model \

@@ -5,6 +5,7 @@
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import os
@@ -13,15 +14,19 @@ import tempfile
 
 import numpy as np
 
-from capricorn_models.vmoe_imagenette import write_json_atomic
+from capricorn_models.summarize_vmoe_run import summarize_run
+from capricorn_models.vmoe_imagenette import sha256_file, write_json_atomic
 
 
 def validate_sample_summary(summary, sample, routing_mode):
+    for key in ("sample", "instrumentation", "correctness"):
+        if not isinstance(summary.get(key), dict):
+            raise ValueError(f"invalid summary section: {key}")
     if summary.get("routing_mode") != routing_mode:
         raise ValueError(f"summary routing does not match {routing_mode}")
-    if summary.get("sample", {}).get("id") != sample.get("id"):
+    if summary["sample"].get("id") != sample.get("id"):
         raise ValueError("summary sample id does not match manifest")
-    instrumentation = summary.get("instrumentation", {})
+    instrumentation = summary["instrumentation"]
     if instrumentation.get("marker_count") != 55:
         raise ValueError("summary must contain 55 trace markers")
     if instrumentation.get("moe_custom_call_count") != 2:
@@ -33,7 +38,7 @@ def validate_sample_summary(summary, sample, routing_mode):
         "1": 350,
     }:
         raise ValueError("summary must contain 350 operator aggregates for both ranks")
-    correctness = summary.get("correctness", {})
+    correctness = summary["correctness"]
     if correctness.get("rank0_rank1_max_abs") != 0.0:
         raise ValueError("P0 and P1 outputs must be identical")
     if correctness.get("rank0_top1") != correctness.get("rank1_top1"):
@@ -324,14 +329,6 @@ def aggregate_imagenette_results(manifest, token_records, expert_records):
     return results, metrics
 
 
-def _sha256_file(path):
-    digest = hashlib.sha256()
-    with pathlib.Path(path).open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def write_result_archive(path, manifest, token_records, expert_records):
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -383,7 +380,7 @@ def write_result_archive(path, manifest, token_records, expert_records):
     return {
         "schema_version": 1,
         "archive_file": path.name,
-        "archive_sha256": _sha256_file(path),
+        "archive_sha256": sha256_file(path),
         "sample_count": len(samples),
         "arrays": {
             name: {"shape": list(value.shape), "dtype": str(value.dtype)}
@@ -391,6 +388,65 @@ def write_result_archive(path, manifest, token_records, expert_records):
         },
         "samples": sample_index,
     }
+
+
+def load_sample_record(artifact_dir, run_dir, sample, routing_mode, *, allow_create=False):
+    """Check one snapshot of the logits before reusing its profiling summary."""
+    status_path = run_dir / "run_status.json"
+    summary_path = run_dir / "summary.json"
+    status = json.loads(status_path.read_text())
+    if not isinstance(status, dict) or any(
+        status.get(f"rank{rank}_status") != 0 for rank in (0, 1)
+    ):
+        raise ValueError(f"unsuccessful two-party run in {run_dir}")
+
+    # Digest only the inputs to the summary, never the large model operands.
+    sources = {
+        path.name: sha256_file(path)
+        for path in (
+            artifact_dir / "metadata.json",
+            artifact_dir / "model.stablehlo.mlir",
+            run_dir / "rank0.log",
+            run_dir / "rank1.log",
+            status_path,
+        )
+    }
+    arrays = {}
+    for key, path in (
+        ("expected", artifact_dir / "expected.npy"),
+        ("rank0", run_dir / "output_rank0.npy"),
+        ("rank1", run_dir / "output_rank1.npy"),
+    ):
+        data = path.read_bytes()
+        sources[path.name] = hashlib.sha256(data).hexdigest()
+        value = np.load(io.BytesIO(data), allow_pickle=False)
+        if not isinstance(value, np.ndarray) or value.shape != (1, 1000):
+            raise ValueError(f"expected logits of shape (1, 1000) in {path}")
+        arrays[key] = value
+    if not np.array_equal(arrays["rank0"], arrays["rank1"]):
+        raise ValueError(f"party logits differ in {run_dir}")
+
+    cached = None
+    if summary_path.is_file() or not allow_create:
+        cached = json.loads(summary_path.read_text())
+        if not isinstance(cached, dict):
+            raise ValueError(f"invalid summary in {run_dir}")
+        if "source_sha256" in cached:
+            if cached["source_sha256"] != sources:
+                raise ValueError(f"stale summary in {run_dir}")
+            validate_sample_summary(cached, sample, routing_mode)
+            return {"summary": cached, **arrays}
+
+    # Validate legacy summaries against their original logs and current logits
+    # before upgrading them. Aggregation never changes the run directory.
+    summary = summarize_run(artifact_dir, run_dir, logits=arrays)
+    validate_sample_summary(summary, sample, routing_mode)
+    if cached is not None and cached != summary:
+        raise ValueError(f"stale legacy summary in {run_dir}")
+    summary["source_sha256"] = sources
+    if allow_create:
+        write_json_atomic(summary_path, summary)
+    return {"summary": summary, **arrays}
 
 
 def load_result_records(manifest, artifact_root, run_root):
@@ -403,30 +459,13 @@ def load_result_records(manifest, artifact_root, run_root):
         for sample in manifest.get("samples", []):
             artifact_dir = artifact_root / routing_mode / sample["id"]
             run_dir = run_root / routing_mode / sample["id"]
-            required = {
-                "summary": run_dir / "summary.json",
-                "expected": artifact_dir / "expected.npy",
-                "rank0": run_dir / "output_rank0.npy",
-                "rank1": run_dir / "output_rank1.npy",
-            }
-            missing = [name for name, path in required.items() if not path.is_file()]
-            if missing:
+            try:
+                record = load_sample_record(artifact_dir, run_dir, sample, routing_mode)
+            except (OSError, EOFError, ValueError) as error:
                 raise ValueError(
-                    f"missing {routing_mode}/{sample['id']} result files: {missing}"
-                )
-            summary = json.loads(required["summary"].read_text())
-            validate_sample_summary(summary, sample, routing_mode)
-            arrays = {
-                name: np.load(path, allow_pickle=False)
-                for name, path in required.items()
-                if name != "summary"
-            }
-            for name, value in arrays.items():
-                if value.size != 1000:
-                    raise ValueError(
-                        f"{routing_mode}/{sample['id']} {name} has {value.size} logits"
-                    )
-            records.append({"summary": summary, **arrays})
+                    f"invalid {routing_mode}/{sample['id']} result: {error}"
+                ) from error
+            records.append(record)
         output[routing_mode] = records
     return output
 

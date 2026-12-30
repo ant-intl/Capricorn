@@ -84,7 +84,7 @@ def _rss_summary(records):
     }
 
 
-def summarize_run(artifact_dir, run_dir):
+def summarize_run(artifact_dir, run_dir, *, logits=None):
     artifact_dir = pathlib.Path(artifact_dir)
     run_dir = pathlib.Path(run_dir)
     metadata_path = artifact_dir / "metadata.json"
@@ -92,9 +92,12 @@ def summarize_run(artifact_dir, run_dir):
     stablehlo = (artifact_dir / "model.stablehlo.mlir").read_text()
     logs = {str(rank): _parse_log(run_dir / f"rank{rank}.log") for rank in (0, 1)}
 
-    expected = np.load(artifact_dir / "expected.npy", allow_pickle=False)
-    rank0 = np.load(run_dir / "output_rank0.npy", allow_pickle=False)
-    rank1 = np.load(run_dir / "output_rank1.npy", allow_pickle=False)
+    if logits is None:
+        expected = np.load(artifact_dir / "expected.npy", allow_pickle=False)
+        rank0 = np.load(run_dir / "output_rank0.npy", allow_pickle=False)
+        rank1 = np.load(run_dir / "output_rank1.npy", allow_pickle=False)
+    else:
+        expected, rank0, rank1 = logits["expected"], logits["rank0"], logits["rank1"]
     absolute_error = np.abs(rank0 - expected)
     difference = rank0.astype(np.float64) - expected.astype(np.float64)
     expected_flat = expected.astype(np.float64).reshape(-1)

@@ -306,15 +306,10 @@ def quantized_rms_norm(
 
     _require_prepared(config, tag)
     value = encode(hidden_states.to(torch.float32), config, f"{tag}.input")
-    square = mul(value, value, config, f"{tag}.square")
-    variance = encode(square.mean(-1, keepdim=True), config, f"{tag}.mean")
-    variance_eps = add(
-        variance,
-        torch.as_tensor(epsilon, dtype=value.dtype, device=value.device),
-        config,
-        f"{tag}.epsilon",
-    )
-    inv_rms = encode(torch.rsqrt(variance_eps), config, f"{tag}.rsqrt")
+    # Small squares and the 1e-6 model epsilon can both round to zero in Q18.
+    # Keep the RMS reduction in FP32 and return to Q18 at the reciprocal root.
+    variance = value.square().mean(-1, keepdim=True)
+    inv_rms = encode(torch.rsqrt(variance + epsilon), config, f"{tag}.rsqrt")
     normalized = mul(value, inv_rms, config, f"{tag}.normalize")
     return mul(normalized, weight, config, f"{tag}.weight")
 

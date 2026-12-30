@@ -6,8 +6,7 @@
 import json
 import pathlib
 
-from capricorn_models.summarize_vmoe_imagenette import validate_sample_summary
-from capricorn_models.summarize_vmoe_run import summarize_run
+from capricorn_models.summarize_vmoe_imagenette import load_sample_record
 from capricorn_models.vmoe_imagenette import write_json_atomic
 
 
@@ -19,36 +18,16 @@ def planned_jobs(samples, routing_modes=("token_choice", "expert_choice")):
     return jobs
 
 
-def _load_or_create_summary(artifact_dir, run_dir):
-    summary_path = pathlib.Path(run_dir) / "summary.json"
-    if summary_path.is_file():
-        return json.loads(summary_path.read_text())
-    summary = summarize_run(artifact_dir, run_dir)
-    write_json_atomic(summary_path, summary)
-    return summary
-
-
 def completed_job(artifact_dir, run_dir, sample, routing_mode):
-    artifact_dir = pathlib.Path(artifact_dir)
-    run_dir = pathlib.Path(run_dir)
-    required = (
-        "run_status.json",
-        "rank0.log",
-        "rank1.log",
-        "output_rank0.npy",
-        "output_rank1.npy",
-    )
-    if not artifact_dir.is_dir() or any(
-        not (run_dir / name).is_file() for name in required
-    ):
-        return False
     try:
-        status = json.loads((run_dir / "run_status.json").read_text())
-        if status.get("rank0_status") != 0 or status.get("rank1_status") != 0:
-            return False
-        summary = _load_or_create_summary(artifact_dir, run_dir)
-        validate_sample_summary(summary, sample, routing_mode)
-    except (OSError, ValueError, KeyError, json.JSONDecodeError):
+        load_sample_record(
+            pathlib.Path(artifact_dir),
+            pathlib.Path(run_dir),
+            sample,
+            routing_mode,
+            allow_create=True,
+        )
+    except (OSError, EOFError, ValueError, KeyError):
         return False
     return True
 
@@ -96,12 +75,26 @@ def run_benchmark(
             write_json_atomic(run_root / "progress.json", progress)
             continue
 
-        run_dir.mkdir(parents=True, exist_ok=True)
-        # An invalid cached summary must not mask the fresh run.  The runner
-        # writes logs and logits; completed_job regenerates this file from
-        # those authoritative artifacts.
-        (run_dir / "summary.json").unlink(missing_ok=True)
-        runner_status = artifact_runner(artifact_dir, run_dir)
+        # Preserve prior results when the artifacts are temporarily unavailable.
+        missing = [
+            name
+            for name in ("metadata.json", "model.stablehlo.mlir", "expected.npy")
+            if not (artifact_dir / name).is_file()
+        ]
+        runner_status = None
+        if not missing:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            # An interrupted retry must not inherit a previous success or mix ranks.
+            for name in (
+                "run_status.json",
+                "summary.json",
+                "output_rank0.npy",
+                "output_rank1.npy",
+                "rank0.log",
+                "rank1.log",
+            ):
+                (run_dir / name).unlink(missing_ok=True)
+            runner_status = artifact_runner(artifact_dir, run_dir)
         valid = runner_status == 0 and completed_job(
             artifact_dir, run_dir, sample, routing_mode
         )
@@ -114,6 +107,7 @@ def run_benchmark(
                     "sample_id": sample_id,
                     "routing_mode": routing_mode,
                     "runner_status": runner_status,
+                    "missing_artifacts": missing,
                 }
             )
             status = "failed"

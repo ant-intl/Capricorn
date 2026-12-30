@@ -59,6 +59,7 @@ from transformers.utils import (
 )
 from transformers.utils.import_utils import is_torch_fx_available
 from .configuration_deepseek import DeepseekConfig
+from .deepseek_routing import assignments_by_expert
 
 if is_flash_attn_2_available():
     from flash_attn import flash_attn_func, flash_attn_varlen_func
@@ -501,25 +502,15 @@ class DeepseekMoE(nn.Module):
         )
 
         expert_cache = torch.zeros_like(x)
-        # idxs = flat_expert_indices.argsort()
-        weight_indices = flat_expert_indices.float() - flat_expert_weights.view(-1)
-        idxs = weight_indices.argsort()
-
-        # tokens_per_expert = flat_expert_indices.bincount().cpu().numpy().cumsum(0)
-        tokens_per_expert = flat_expert_indices.bincount().cpu().cumsum(0)
-        token_idxs = idxs // self.num_experts_per_tok
-        for i, end_idx in enumerate(tokens_per_expert):
-            start_idx = 0 if i == 0 else tokens_per_expert[i - 1]
-            if start_idx == end_idx:
-                continue
-            expert = self.experts[i]
-
-            end_idx = min(end_idx, start_idx + max_tokens_per_expert)
-
-            exp_token_idx = token_idxs[start_idx:end_idx]
+        for i, positions in assignments_by_expert(
+            flat_expert_indices, flat_expert_weights.reshape(-1), max_tokens_per_expert
+        ):
+            exp_token_idx = torch.div(
+                positions, self.num_experts_per_tok, rounding_mode="floor"
+            )
             expert_tokens = x[exp_token_idx]
-            expert_out = expert(expert_tokens)
-            expert_out.mul_(flat_expert_weights[idxs[start_idx:end_idx]])
+            expert_out = self.experts[i](expert_tokens)
+            expert_out.mul_(flat_expert_weights[positions])
             expert_cache.scatter_reduce_(
                 0,
                 exp_token_idx.view(-1, 1).repeat(1, x.shape[-1]),

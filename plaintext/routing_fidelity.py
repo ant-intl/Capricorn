@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
 from typing import Iterable
 
@@ -20,6 +21,12 @@ from original_mode import (
     validate_float_all_experts_model,
     validate_original_model,
 )
+
+
+# The standalone model directory contains hyphens, so use a dynamic import.
+_deepseek_assignment_from_selection = import_module(
+    "deepseek-moe-16b-base.deepseek_routing"
+).assignment_from_selection
 
 
 DEFAULT_DATASETS = (
@@ -105,57 +112,6 @@ def _assignment_from_scores(
             ).indices
             token_indices = token_indices[kept]
         assignment[token_indices, expert_idx] = True
-    return assignment
-
-
-def _deepseek_assignment_from_selection(
-    selected_experts: torch.Tensor,
-    selected_weights: torch.Tensor,
-    *,
-    num_experts: int,
-    capacity_top_k: int,
-    capacity_factor: float,
-) -> torch.Tensor:
-    if selected_experts.ndim != 2:
-        raise ValueError("selected experts must have shape [tokens, top_k]")
-    if selected_weights.shape != selected_experts.shape:
-        raise ValueError("selected expert indices and weights must align")
-    num_tokens, active_top_k = selected_experts.shape
-    if not 1 <= active_top_k <= num_experts:
-        raise ValueError(
-            f"active_top_k must be in [1, {num_experts}], "
-            f"got {active_top_k}"
-        )
-    capacity = math.ceil(
-        num_tokens * capacity_top_k * capacity_factor / num_experts
-    )
-
-    # Match DeepseekMoE.moe_infer exactly. Subtracting the gate weight from
-    # the integer expert id groups entries by expert and ranks each group by
-    # descending weight. argsort tie behavior and flattened token indexing
-    # are intentionally preserved.
-    flat_experts = selected_experts.reshape(-1)
-    flat_weights = selected_weights.reshape(-1)
-    weight_indices = flat_experts.float() - flat_weights
-    sorted_indices = weight_indices.argsort()
-    token_indices = sorted_indices // active_top_k
-    cumulative = (
-        flat_experts.bincount(minlength=num_experts).cpu().cumsum(0)
-    )
-    assignment = torch.zeros(
-        (num_tokens, num_experts),
-        dtype=torch.bool,
-        device=selected_experts.device,
-    )
-    start = 0
-    for expert_idx, end_tensor in enumerate(cumulative):
-        end = int(end_tensor.item())
-        kept_end = min(end, start + capacity)
-        assignment[
-            token_indices[start:kept_end],
-            expert_idx,
-        ] = True
-        start = end
     return assignment
 
 
